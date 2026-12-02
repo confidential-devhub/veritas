@@ -50,7 +50,7 @@ class BaremetalExtractor(PlatformExtractor):
     # rhel-coreos-extensions / rhel-coreos-10-extensions.
     EXTENSIONS_IMAGE_TAG_RE = re.compile(r"rhel-coreos(-\d+)?-extensions")
     INITRD_GLOB = "osbuilder-images/*/kata-cc.initrd"
-    GPU_INITRD_GLOB = "osbuilder-images/*/kata-*gpu*.initrd"
+    GPU_INITRD_GLOB = "osbuilder-images/*/kata-cc-*gpu*.initrd"
 
     OCP_RELEASE_REPO = "quay.io/openshift-release-dev/ocp-release"
 
