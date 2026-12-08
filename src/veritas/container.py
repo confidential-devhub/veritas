@@ -45,6 +45,13 @@ class ContainerImage:
         manifest = json.loads(out)
         return manifest.get("annotations", {})
 
+    def get_labels(self, image_ref):
+        """Return image config labels without pulling the image."""
+        cmd = ["skopeo", "inspect", f"docker://{image_ref}"]
+        cmd.extend(self._auth_args())
+        out = self._run(cmd)
+        return json.loads(out).get("Labels") or {}
+
     def get_pinned_reference(self):
         """Return a digest-pinned image reference."""
         digest = self.get_digest()
