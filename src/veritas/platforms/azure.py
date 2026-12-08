@@ -64,7 +64,7 @@ class AzureExtractor(PlatformExtractor):
     def extract(self) -> list[ReferenceValue]:
         """Verify, pull dm-verity image(s), and parse measurements.
 
-        Tries OCI annotations first (no image pull required).
+        Tries OCI annotations and image labels first (no image pull required).
         Falls back to extracting the embedded measurements.json.
         """
         merged = {}
@@ -80,12 +80,12 @@ class AzureExtractor(PlatformExtractor):
             log.info("Signature verified.")
             values = self._measurements_from_annotations(image, image_ref)
             if values is None:
-                log.info("No OCI annotations found, falling back to image pull.")
+                log.info("No measurements in image metadata, falling back to image pull.")
                 image.pull(image_ref)
                 raw = image.extract_file(image_ref, self.MEASUREMENTS_PATH)
                 values = self._parse_measurements(json.loads(raw))
             else:
-                log.info("Measurements loaded from OCI annotations.")
+                log.info("Measurements loaded from image metadata.")
 
             for v in values:
                 if v.name in merged:
@@ -126,32 +126,32 @@ class AzureExtractor(PlatformExtractor):
         return f"{self.tee}_{pcr_name}"
 
     def _measurements_from_annotations(self, image: ContainerImage, image_ref: str) -> list[ReferenceValue] | None:
-        """Extract measurements from OCI annotations without pulling the image.
+        """Extract measurements from OCI annotations or image labels without pulling the image.
 
-        Expects annotations keyed as:
+        Expects keys as:
             io.github.confidential-containers.measurements.algorithm = sha256
             io.github.confidential-containers.measurements.pcr03 = 0x...
             io.github.confidential-containers.measurements.pcr09 = 0x...
             ...
 
-        Returns None if no matching annotations are present.
+        Annotations are used by OCI images, labels by Docker v2 images.
+        Returns None if no matching keys are present.
         """
-        try:
-            annotations = image.get_annotations(image_ref)
-        except RuntimeError:
-            return None
-
         base = self.ANNOTATION_BASE + "."
-        alg = annotations.get(base + "algorithm", "sha256")
-        pcr_data = {
-            k[len(base):]: v
-            for k, v in annotations.items()
-            if k.startswith(base + "pcr")
-        }
-        if not pcr_data:
-            return None
-
-        return self._parse_measurements({"measurements": {alg: pcr_data}})
+        for get_metadata in (image.get_annotations, image.get_labels):
+            try:
+                metadata = get_metadata(image_ref)
+            except RuntimeError:
+                continue
+            alg = metadata.get(base + "algorithm", "sha256")
+            pcr_data = {
+                k[len(base):]: v
+                for k, v in metadata.items()
+                if k.startswith(base + "pcr")
+            }
+            if pcr_data:
+                return self._parse_measurements({"measurements": {alg: pcr_data}})
+        return None
 
     def _parse_measurements(self, measurements: dict) -> list[ReferenceValue]:
         """Convert measurements.json to ReferenceValues."""
