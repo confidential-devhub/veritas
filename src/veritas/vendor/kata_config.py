@@ -22,7 +22,9 @@ The assembly, for kata-containers 3.x, is (in emission order):
 4. systemd parameters for image-based guests (initrd-based guests, which is
    what OSC confidential containers use, get none)
 5. ``panic=1`` (``qemu.go``, ``defaultKernelParameters``)
-6. ``nr_cpus=N`` (``qemu.go``, the pod's vCPU count)
+6. ``nr_cpus=N`` (``qemu.go``, the pod's vCPU count). kata 4.0 and later
+   skip it for confidential guests (upstream commit e475d870, "runtime:
+   qemu: don't set maxcpus when confidential guest is enabled")
 7. ``selinux=0`` or ``selinux=1`` (``disable_guest_selinux``)
 8. ``scsi_mod.scan=none`` when ``block_device_driver`` is ``virtio-scsi``
    (``katautils/config.go``, ``SetKernelParams``)
@@ -49,6 +51,7 @@ was denied by policy.
 from __future__ import annotations
 
 import logging
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,10 +109,16 @@ class KataGuestConfig:
     debug_console: bool = False
     cdh_api_timeout: int = 0
     launch_process_timeout: int = 0
+    nr_cpus: bool = True
 
     @classmethod
-    def from_toml(cls, path: str | Path) -> "KataGuestConfig":
+    def from_toml(cls, path: str | Path, kata_version: str | None = None) -> "KataGuestConfig":
         """Parse a kata runtime-class configuration.toml.
+
+        ``kata_version`` is the kata-containers version the config ships
+        with. It decides whether ``nr_cpus`` is part of the command line:
+        kata 4.0 and later drop it for confidential guests. When unknown, the
+        3.x behaviour (``nr_cpus`` present) is kept.
 
         Raises KataConfigError when the file is unreadable, unparseable, or
         describes a guest this module cannot reconstruct a command line for.
@@ -129,6 +138,11 @@ class KataGuestConfig:
                 "not reconstruct"
             )
         agent = doc.get("agent", {}).get("kata", {})
+        major = _major_version(kata_version)
+        if major is None:
+            log.warning("unknown kata version %r, assuming nr_cpus is in the "
+                        "guest kernel command line (kata 3.x)", kata_version)
+        confidential = hyp.get("confidential_guest", False)
         return cls(
             kernel_params=hyp.get("kernel_params", ""),
             hypervisor_debug=hyp.get("enable_debug", False),
@@ -141,7 +155,23 @@ class KataGuestConfig:
             debug_console=agent.get("debug_console_enabled", False),
             cdh_api_timeout=agent.get("cdh_api_timeout", 0),
             launch_process_timeout=agent.get("launch_process_timeout", 0),
+            nr_cpus=not (confidential and major is not None and major >= 4),
         )
+
+
+def kata_version_from_rpm(name: str) -> str | None:
+    """Version of a kata-containers RPM file name, e.g. ``4.2.0``."""
+    m = re.match(r"kata-containers-(\d+(?:\.\d+)*)-", Path(name).name)
+    return m.group(1) if m else None
+
+
+def _major_version(version: str | None) -> int | None:
+    if not version:
+        return None
+    try:
+        return int(version.split(".")[0])
+    except ValueError:
+        return None
 
 
 def guest_kernel_cmdline(cfg: KataGuestConfig, nr_cpus: int) -> str:
@@ -158,7 +188,8 @@ def guest_kernel_cmdline(cfg: KataGuestConfig, nr_cpus: int) -> str:
     params += LEGACY_SERIAL_CONSOLE_PARAMS if cfg.legacy_serial else VIRTIO_CONSOLE_PARAMS
     params.append("debug" if cfg.hypervisor_debug else "quiet")
     params.append("panic=1")
-    params.append(f"nr_cpus={nr_cpus}")
+    if cfg.nr_cpus:
+        params.append(f"nr_cpus={nr_cpus}")
     params.append("selinux=0" if cfg.disable_guest_selinux else "selinux=1")
     if cfg.block_device_driver == "virtio-scsi":
         params.append("scsi_mod.scan=none")

@@ -18,6 +18,7 @@ from veritas.vendor.kata_config import (
     KataConfigError,
     KataGuestConfig,
     cmdline_variants,
+    kata_version_from_rpm,
 )
 from veritas.platforms.utils import remap_registry
 
@@ -114,7 +115,7 @@ class BaremetalExtractor(PlatformExtractor):
             )
         return cfg
 
-    def _parse_guest_configs(self, extract_path: Path):
+    def _parse_guest_configs(self, extract_path: Path, kata_version: str | None = None):
         """Parse the per-runtime-class configuration.toml from the kata RPM.
 
         The configs live next to the kernel/initrd artifacts veritas already
@@ -128,7 +129,7 @@ class BaremetalExtractor(PlatformExtractor):
             matches = list(extract_path.glob(f"etc/kata-containers/{class_dir}/configuration.toml"))
             if not matches:
                 continue
-            self._guest_configs[key] = KataGuestConfig.from_toml(matches[0])
+            self._guest_configs[key] = KataGuestConfig.from_toml(matches[0], kata_version)
             log.info("Parsed guest cmdline config (%s): %s", key, matches[0])
 
     @property
@@ -291,14 +292,15 @@ class BaremetalExtractor(PlatformExtractor):
 
         with tempfile.TemporaryDirectory() as extract_dir:
             if self.kata_rpm:
-                log.info("Using custom kata RPM: %s", self.kata_rpm)
-                self._extract_rpm(self.kata_rpm, extract_dir)
+                kata_rpm = self.kata_rpm
+                log.info("Using custom kata RPM: %s", kata_rpm)
             else:
                 kata_rpms = list(rpm_dir.glob(self.KATA_RPM_GLOB))
                 if not kata_rpms:
                     raise RuntimeError(f"No {self.KATA_RPM_GLOB} found in extensions")
-                log.info("Found kata RPM: %s", kata_rpms[0].name)
-                self._extract_rpm(kata_rpms[0], extract_dir)
+                kata_rpm = kata_rpms[0]
+                log.info("Found kata RPM: %s", kata_rpm.name)
+            self._extract_rpm(kata_rpm, extract_dir)
 
             edk2_rpms = list(rpm_dir.glob(self.EDK2_RPM_GLOB))
             if not edk2_rpms:
@@ -310,7 +312,7 @@ class BaremetalExtractor(PlatformExtractor):
 
             # Guest cmdlines are derived from the RPM's own configuration
             # (needed before any measurement is computed).
-            self._parse_guest_configs(extract_path)
+            self._parse_guest_configs(extract_path, kata_version_from_rpm(kata_rpm.name))
 
             vmlinuz_candidates = list(extract_path.rglob("osbuilder-images/*/vmlinuz"))
             if vmlinuz_candidates:
@@ -506,9 +508,12 @@ class BaremetalExtractor(PlatformExtractor):
         cmdlines = self._kernel_cmdlines(is_gpu=is_gpu)
         measurements = []
 
-        for cmdline in cmdlines:
-            # Extract nr_cpus from cmdline for vcpus param, default to 1
-            vcpus = 1
+        for n, cmdline in enumerate(cmdlines, start=1):
+            # Generated variants come one per vCPU count. kata 4.0 dropped
+            # nr_cpus for confidential guests, but the vCPU count still
+            # shapes the SNP measurement, so prefer nr_cpus when present
+            # (--kernel-cmdline) and fall back to the variant's position.
+            vcpus = n
             for part in cmdline.split():
                 if part.startswith("nr_cpus="):
                     try:
@@ -572,7 +577,8 @@ class BaremetalExtractor(PlatformExtractor):
         rtmr1_values = []
         rtmr2_values = []
 
-        for cmdline in cmdlines:
+        # Without nr_cpus every variant is the same string; measure each once.
+        for cmdline in dict.fromkeys(cmdlines):
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmpdir = Path(tmpdir)
                 kernel_link = tmpdir / "vmlinuz"

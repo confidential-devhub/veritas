@@ -24,6 +24,7 @@ from veritas.vendor.kata_config import (
     KataGuestConfig,
     cmdline_variants,
     guest_kernel_cmdline,
+    kata_version_from_rpm,
 )
 
 # kata-tdx (default runtime class), rhaos 4.22: hypervisor debug on,
@@ -114,3 +115,54 @@ def test_nr_cpus_variants_differ_only_in_cpu_count():
         v.replace(f"nr_cpus={i + 1}", "nr_cpus=N") for i, v in enumerate(variants)
     }
     assert normalized == {RHAOS_4_22_TDX_CMDLINE_1CPU.replace("nr_cpus=1", "nr_cpus=N")}
+
+
+# kata 4.0 and later skip nr_cpus for confidential guests (upstream commit
+# e475d870). OCP 4.20.51 ships kata-containers 4.2.0-2.rhaos4.20, whose
+# kata-tdx config only differs from the 3.31 one in settings that do not
+# reach the command line.
+KATA_TDX_TOML = """
+[hypervisor.qemu]
+kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"
+enable_debug = true
+confidential_guest = true
+
+[agent.kata]
+enable_debug = true
+launch_process_timeout = 6
+"""
+
+
+def _write_toml(tmp_path, text):
+    path = tmp_path / "configuration.toml"
+    path.write_text(text)
+    return path
+
+
+def test_kata_version_from_rpm():
+    assert kata_version_from_rpm("kata-containers-4.2.0-2.rhaos4.20.el9.x86_64.rpm") == "4.2.0"
+    assert kata_version_from_rpm("/x/kata-containers-3.31.0-6.rhaos4.22.el9.x86_64.rpm") == "3.31.0"
+    assert kata_version_from_rpm("custom.rpm") is None
+
+
+def test_kata_3_confidential_guest_keeps_nr_cpus(tmp_path):
+    cfg = KataGuestConfig.from_toml(_write_toml(tmp_path, KATA_TDX_TOML), "3.31.0")
+    assert guest_kernel_cmdline(cfg, 1) == RHAOS_4_22_TDX_CMDLINE_1CPU
+
+
+def test_kata_4_confidential_guest_drops_nr_cpus(tmp_path):
+    cfg = KataGuestConfig.from_toml(_write_toml(tmp_path, KATA_TDX_TOML), "4.2.0")
+    expected = RHAOS_4_22_TDX_CMDLINE_1CPU.replace(" nr_cpus=1", "")
+    assert guest_kernel_cmdline(cfg, 1) == expected
+    assert set(cmdline_variants(cfg, 4)) == {expected}
+
+
+def test_kata_4_non_confidential_guest_keeps_nr_cpus(tmp_path):
+    toml = KATA_TDX_TOML.replace("confidential_guest = true", "confidential_guest = false")
+    cfg = KataGuestConfig.from_toml(_write_toml(tmp_path, toml), "4.2.0")
+    assert "nr_cpus=2" in guest_kernel_cmdline(cfg, 2)
+
+
+def test_unknown_kata_version_keeps_nr_cpus(tmp_path):
+    cfg = KataGuestConfig.from_toml(_write_toml(tmp_path, KATA_TDX_TOML), None)
+    assert "nr_cpus=1" in guest_kernel_cmdline(cfg, 1)
